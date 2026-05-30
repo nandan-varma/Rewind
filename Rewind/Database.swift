@@ -1,7 +1,7 @@
 import Foundation
 import SQLite3
 
-private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+nonisolated(unsafe) private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
 actor Database {
     static let shared = Database()
@@ -250,6 +250,50 @@ actor Database {
         let dir = appSupportDirURL().appendingPathComponent("Screenshots")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    func deleteOlderThan(days: Int) -> Int {
+        guard days > 0 else { return 0 }
+        let cutoff = Date().addingTimeInterval(-Double(days) * 86_400)
+        var count = 0
+        var pathStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "SELECT image_path, thumbnail_path FROM screenshots WHERE timestamp < ?;", -1, &pathStmt, nil) == SQLITE_OK {
+            defer { sqlite3_finalize(pathStmt) }
+            sqlite3_bind_double(pathStmt, 1, cutoff.timeIntervalSince1970)
+            while sqlite3_step(pathStmt) == SQLITE_ROW {
+                try? FileManager.default.removeItem(atPath: colText(pathStmt, 0))
+                try? FileManager.default.removeItem(atPath: colText(pathStmt, 1))
+                count += 1
+            }
+        }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "DELETE FROM screenshots WHERE timestamp < ?;", -1, &stmt, nil) == SQLITE_OK else { return count }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_double(stmt, 1, cutoff.timeIntervalSince1970)
+        sqlite3_step(stmt)
+        return count
+    }
+
+    func deleteAll() {
+        let dir = screenshotsDir()
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        sqlite3_exec(db, "DELETE FROM screenshots;", nil, nil, nil)
+        sqlite3_exec(db, "DELETE FROM embeddings;", nil, nil, nil)
+        sqlite3_exec(db, "VACUUM;", nil, nil, nil)
+    }
+
+    func storageStats() -> StorageStats {
+        let count = totalCount()
+        let dir = screenshotsDir()
+        var bytes: Int64 = 0
+        let keys: [URLResourceKey] = [.fileSizeKey]
+        if let enumerator = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: keys) {
+            for case let url as URL in enumerator {
+                bytes += Int64((try? url.resourceValues(forKeys: Set(keys)))?.fileSize ?? 0)
+            }
+        }
+        return StorageStats(screenshotCount: count, totalBytes: bytes)
     }
 
     // MARK: - Private Helpers

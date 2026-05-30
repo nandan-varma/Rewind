@@ -13,24 +13,30 @@ class CaptureEngine {
     var hasPermission = false
     var captureCount = 0
     var lastCaptureTime: Date?
+    var lastError: String?
 
     private var captureTask: Task<Void, Never>?
+    private var cleanupTask: Task<Void, Never>?
     private var lastFrameHash: UInt64 = 0
 
     // MARK: - Permission
 
     func checkPermission() async {
         do {
-            _ = try await SCShareableContent.current
+            _ = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             hasPermission = true
+            lastError = nil
         } catch {
             hasPermission = false
         }
     }
 
     func requestPermission() async {
-        // Attempting SCShareableContent triggers the system permission dialog.
         await checkPermission()
+        if !hasPermission {
+            // Fall through to the "Open System Settings" button in PermissionView.
+            // On first call, SCShareableContent will show the system prompt automatically.
+        }
     }
 
     // MARK: - Lifecycle
@@ -41,25 +47,42 @@ class CaptureEngine {
         captureTask = Task.detached(priority: .background) { [weak self] in
             await self?.captureLoop()
         }
+        cleanupTask = Task.detached(priority: .background) { [weak self] in
+            await self?.cleanupLoop()
+        }
     }
 
     func stopCapture() {
-        isCapturing = false
         captureTask?.cancel()
+        cleanupTask?.cancel()
         captureTask = nil
+        cleanupTask = nil
+        isCapturing = false
     }
 
     // MARK: - Capture Loop
 
+    private func cleanupLoop() async {
+        while !Task.isCancelled {
+            let days = PrivacyManager.shared.retentionDays
+            if days > 0 {
+                let deleted = await Database.shared.deleteOlderThan(days: days)
+                if deleted > 0 { SearchEngine.shared.refresh() }
+            }
+            try? await Task.sleep(for: .seconds(3600))
+        }
+    }
+
     private func captureLoop() async {
         while !Task.isCancelled {
+            let interval = PrivacyManager.shared.captureInterval
             do {
                 try await captureFrame()
+                try? await Task.sleep(for: .seconds(interval))
             } catch {
-                // Permission revoked or error — back off
-                try? await Task.sleep(for: .seconds(10))
+                await MainActor.run { self.lastError = error.localizedDescription }
+                try? await Task.sleep(for: .seconds(max(interval, 10)))
             }
-            try? await Task.sleep(for: .seconds(2))
         }
     }
 
@@ -69,17 +92,14 @@ class CaptureEngine {
 
         let frontApp = NSWorkspace.shared.frontmostApplication
         let bundleID = frontApp?.bundleIdentifier ?? ""
-
         guard !privacy.shouldExclude(bundleID: bundleID) else { return }
 
-        let content = try await SCShareableContent.current
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first else { return }
 
-        let excluded = content.applications.filter { app in
-            privacy.shouldExclude(bundleID: app.bundleIdentifier)
-        }
-
+        let excluded = content.applications.filter { privacy.shouldExclude(bundleID: $0.bundleIdentifier) }
         let filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
+
         let config = SCStreamConfiguration()
         config.width = display.width
         config.height = display.height
@@ -91,8 +111,7 @@ class CaptureEngine {
         guard hash != lastFrameHash else { return }
         lastFrameHash = hash
 
-        let metadata = captureMetadata(frontApp: frontApp, content: content)
-
+        let metadata = buildMetadata(frontApp: frontApp)
         guard !privacy.shouldExclude(url: metadata.browserURL) else { return }
         guard !(privacy.excludePrivateBrowsing && metadata.isPrivateBrowsing) else { return }
 
@@ -104,21 +123,20 @@ class CaptureEngine {
     private func processAndStore(image: CGImage, metadata: CaptureMetadata) async {
         let id = UUID()
         let now = Date()
+        let privacy = PrivacyManager.shared
 
-        let db = Database.shared
-        let imagesDir = await db.screenshotsDir()
-
+        let imagesDir = await Database.shared.screenshotsDir()
         let imagePath = imagesDir.appendingPathComponent("\(id.uuidString).jpg").path
         let thumbPath = imagesDir.appendingPathComponent("thumb_\(id.uuidString).jpg").path
 
-        guard saveJPEG(image, to: imagePath, quality: 0.85) else { return }
-        let thumb = thumbnail(from: image, maxDimension: 320)
-        saveJPEG(thumb ?? image, to: thumbPath, quality: 0.7)
+        guard saveJPEG(image, to: imagePath, quality: privacy.jpegQuality) else { return }
+        if let thumb = thumbnail(from: image, maxDimension: privacy.thumbnailMaxDimension) {
+            saveJPEG(thumb, to: thumbPath, quality: 0.75)
+        }
 
         async let ocrText = OCREngine.extractText(from: image)
-        async let embedding = ImageEmbeddingEngine.featurePrint(for: image)
-
-        let (text, fp) = await (ocrText, embedding)
+        async let fp = ImageEmbeddingEngine.featurePrint(for: image)
+        let (text, featurePrint) = await (ocrText, fp)
 
         let screenshot = Screenshot(
             id: id,
@@ -134,55 +152,64 @@ class CaptureEngine {
             displayNumber: metadata.displayNumber
         )
 
-        await db.insert(screenshot: screenshot, featurePrint: fp)
+        await Database.shared.insert(screenshot: screenshot, featurePrint: featurePrint)
         captureCount += 1
         lastCaptureTime = now
     }
 
     // MARK: - Metadata
 
-    private func captureMetadata(frontApp: NSRunningApplication?, content: SCShareableContent) -> CaptureMetadata {
+    private func buildMetadata(frontApp: NSRunningApplication?) -> CaptureMetadata {
         let appName = frontApp?.localizedName ?? ""
         let bundleID = frontApp?.bundleIdentifier ?? ""
-
         var windowTitle = ""
-        let browserURL: String? = nil
         var tabName: String? = nil
-        let isPrivate = false
 
         if let pid = frontApp?.processIdentifier {
             let options = CGWindowListOption.optionOnScreenOnly
             if let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] {
                 for win in list {
-                    if (win[kCGWindowOwnerPID as String] as? Int32) == pid {
-                        windowTitle = win[kCGWindowName as String] as? String ?? ""
+                    guard (win[kCGWindowOwnerPID as String] as? pid_t) == pid else { continue }
+                    guard (win[kCGWindowLayer as String] as? Int) == 0 else { continue }
+                    if let title = win[kCGWindowName as String] as? String, !title.isEmpty {
+                        windowTitle = title
                         break
                     }
                 }
             }
+        }
 
-            // Extract URL from browser windows via window title heuristics
-            if isBrowser(bundleID: bundleID), windowTitle.contains(" - ") {
-                let parts = windowTitle.components(separatedBy: " - ")
-                tabName = parts.first
+        if isBrowser(bundleID: bundleID) {
+            // Window title for browsers is typically "Page Title - Browser Name"
+            // Extract the page title portion
+            let knownSuffixes = [" - Safari", " - Google Chrome", " - Firefox",
+                                 " - Microsoft Edge", " - Brave", " - Arc"]
+            for suffix in knownSuffixes where windowTitle.hasSuffix(suffix) {
+                tabName = String(windowTitle.dropLast(suffix.count))
+                break
             }
+            tabName = tabName ?? windowTitle
         }
 
         return CaptureMetadata(
             activeApp: appName,
             bundleID: bundleID,
             windowTitle: windowTitle,
-            browserURL: browserURL,
+            browserURL: nil,
             tabName: tabName,
             displayNumber: 0,
-            isPrivateBrowsing: isPrivate
+            isPrivateBrowsing: false
         )
     }
 
+    private let knownBrowsers: Set<String> = [
+        "com.apple.Safari", "com.google.Chrome", "org.mozilla.firefox",
+        "com.microsoft.edgemac", "com.brave.Browser", "com.operasoftware.Opera",
+        "company.thebrowser.Browser"
+    ]
+
     private func isBrowser(bundleID: String) -> Bool {
-        let browsers = ["com.apple.Safari", "com.google.Chrome", "org.mozilla.firefox",
-                        "com.microsoft.edgemac", "com.brave.Browser", "com.operasoftware.Opera"]
-        return browsers.contains(bundleID)
+        knownBrowsers.contains(bundleID)
     }
 
     // MARK: - Image Utilities
@@ -194,14 +221,14 @@ class CaptureEngine {
         guard let ctx = CGContext(
             data: &pixels, width: size, height: size,
             bitsPerComponent: 8, bytesPerRow: size,
-            space: colorSpace, bitmapInfo: CGImageAlphaInfo.none.rawValue
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
         ) else { return 0 }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
-
-        let avg = Double(pixels.reduce(0, { $0 + Int($1) })) / Double(pixels.count)
+        let avg = Double(pixels.reduce(0) { $0 + Int($1) }) / Double(pixels.count)
         var hash: UInt64 = 0
-        for (i, p) in pixels.enumerated() {
-            if Double(p) > avg { hash |= (1 << i) }
+        for (i, p) in pixels.enumerated() where Double(p) > avg {
+            hash |= 1 << i
         }
         return hash
     }
@@ -212,17 +239,16 @@ class CaptureEngine {
         guard let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.jpeg" as CFString, 1, nil) else {
             return false
         }
-        let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-        CGImageDestinationAddImage(dest, image, opts as CFDictionary)
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
         return CGImageDestinationFinalize(dest)
     }
 
     private func thumbnail(from image: CGImage, maxDimension: Int) -> CGImage? {
         let w = image.width, h = image.height
+        guard w > 0, h > 0 else { return nil }
         let scale = Double(maxDimension) / Double(max(w, h))
-        let tw = Int(Double(w) * scale)
-        let th = Int(Double(h) * scale)
-
+        let tw = max(1, Int(Double(w) * scale))
+        let th = max(1, Int(Double(h) * scale))
         let cs = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil, width: tw, height: th,
@@ -230,6 +256,7 @@ class CaptureEngine {
             space: cs,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return nil }
+        ctx.interpolationQuality = .high
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: tw, height: th))
         return ctx.makeImage()
     }

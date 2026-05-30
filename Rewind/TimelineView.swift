@@ -6,6 +6,20 @@ private struct DayGroup: Identifiable {
     let screenshots: [Screenshot]
 }
 
+private let shortTimeFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.timeStyle = .short
+    f.dateStyle = .none
+    return f
+}()
+
+private let mediumDateFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.dateStyle = .medium
+    f.timeStyle = .none
+    return f
+}()
+
 struct TimelineView: View {
     @Binding var selected: Screenshot?
     let screenshots: [Screenshot]
@@ -22,92 +36,114 @@ struct TimelineView: View {
             } else if cal.isDateInYesterday(ss.timestamp) {
                 key = "Yesterday"
             } else {
-                let fmt = DateFormatter()
-                fmt.dateStyle = .medium
-                fmt.timeStyle = .none
-                key = fmt.string(from: ss.timestamp)
+                key = mediumDateFormatter.string(from: ss.timestamp)
             }
             if dict[key] == nil { order.append(key) }
             dict[key, default: []].append(ss)
         }
 
-        return order.compactMap { key -> DayGroup? in
-            guard let items = dict[key] else { return nil }
-            return DayGroup(id: key, label: key, screenshots: items)
+        return order.compactMap { key in
+            dict[key].map { DayGroup(id: key, label: key, screenshots: $0) }
         }
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                ForEach(groups) { group in
-                    Section {
-                        timelineStrip(items: group.screenshots)
-                            .padding(.bottom, 12)
-                    } header: {
-                        sectionHeader(group.label)
+        if screenshots.isEmpty {
+            emptyState
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    ForEach(groups) { group in
+                        Section {
+                            timelineStrip(items: group.screenshots)
+                                .padding(.bottom, 16)
+                        } header: {
+                            sectionHeader(group.label)
+                        }
                     }
                 }
             }
         }
     }
 
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "rectangle.grid.1x2")
+                .font(.system(size: 40, weight: .light))
+                .foregroundStyle(.secondary)
+            Text("No screenshots to display")
+                .font(.headline)
+            Text("Try adjusting your search query or date filter.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(48)
+    }
+
     private func sectionHeader(_ label: String) -> some View {
-        Text(label)
-            .font(.headline)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.regularMaterial)
+        HStack {
+            Text(label)
+                .font(.subheadline.weight(.semibold))
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.regularMaterial)
     }
 
     private func timelineStrip(items: [Screenshot]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 10) {
                 ForEach(items) { ss in
-                    timelineCard(ss)
+                    TimelineCard(screenshot: ss, isSelected: selected?.id == ss.id)
+                        .onTapGesture { selected = ss }
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .padding(.vertical, 10)
         }
     }
+}
 
-    private func timelineCard(_ ss: Screenshot) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            AsyncImage(url: URL(fileURLWithPath: ss.thumbnailPath)) { phase in
+// MARK: - Timeline Card
+
+private struct TimelineCard: View {
+    let screenshot: Screenshot
+    let isSelected: Bool
+    @State private var isHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            AsyncImage(url: URL(fileURLWithPath: screenshot.thumbnailPath)) { phase in
                 switch phase {
                 case .success(let img):
                     img.resizable().aspectRatio(contentMode: .fill)
                 default:
-                    Rectangle().fill(Color.secondary.opacity(0.1))
+                    Rectangle()
+                        .fill(Color.secondary.opacity(0.1))
                         .overlay(ProgressView().scaleEffect(0.5))
                 }
             }
-            .frame(width: 160, height: 100)
-            .clipped()
-            .cornerRadius(8)
+            .frame(width: 180, height: 112)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 2)
+            )
+            .shadow(color: .black.opacity(isHovered ? 0.12 : 0.06), radius: isHovered ? 6 : 2)
+            .animation(.easeInOut(duration: 0.12), value: isHovered)
 
-            Text(timeLabel(ss.timestamp))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-
-            Text(ss.activeApp)
-                .font(.caption2.weight(.medium))
-                .lineLimit(1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(shortTimeFormatter.string(from: screenshot.timestamp))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Text(screenshot.activeApp.isEmpty ? "Unknown" : screenshot.activeApp)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+            }
         }
-        .frame(width: 160)
-        .onTapGesture { selected = ss }
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(selected?.id == ss.id ? Color.accentColor : Color.clear, lineWidth: 2)
-        )
-    }
-
-    private func timeLabel(_ date: Date) -> String {
-        let fmt = DateFormatter()
-        fmt.dateStyle = .none
-        fmt.timeStyle = .short
-        return fmt.string(from: date)
+        .frame(width: 180)
+        .onHover { isHovered = $0 }
     }
 }
