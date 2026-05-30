@@ -8,7 +8,7 @@ struct ContentView: View {
     @State private var dateFilter: DateRangeFilter = .all
     @State private var selectedScreenshot: Screenshot? = nil
     @State private var showSettings = false
-    @State private var viewMode: ViewMode = .grid
+    @State private var viewMode: ViewMode = .timeline
     @State private var availableApps: [(name: String, bundleID: String)] = []
     @State private var hasHistory: Bool? = nil
     @FocusState private var searchFocused: Bool
@@ -247,10 +247,13 @@ struct ContentView: View {
 
     private var statusText: String {
         let count = engine.results.count
-        if query.isEmpty && dateFilter == .all && selectedApp == nil {
-            return "\(count) screenshot\(count == 1 ? "" : "s")"
+        if engine.isImageSearchMode {
+            return "\(count) similar capture\(count == 1 ? "" : "s")"
         }
-        return "\(count) result\(count == 1 ? "" : "s")"
+        if query.isEmpty && dateFilter == .all && selectedApp == nil {
+            return count == 0 ? "No captures yet" : "\(count) capture\(count == 1 ? "" : "s")"
+        }
+        return count == 0 ? "Nothing found" : "\(count) match\(count == 1 ? "" : "es")"
     }
 
     // MARK: - Actions

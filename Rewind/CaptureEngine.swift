@@ -111,7 +111,7 @@ class CaptureEngine {
         guard hash != lastFrameHash else { return }
         lastFrameHash = hash
 
-        let metadata = buildMetadata(frontApp: frontApp)
+        let metadata = await buildMetadata(frontApp: frontApp)
         guard !privacy.shouldExclude(url: metadata.browserURL) else { return }
         guard !(privacy.excludePrivateBrowsing && metadata.isPrivateBrowsing) else { return }
 
@@ -159,11 +159,13 @@ class CaptureEngine {
 
     // MARK: - Metadata
 
-    private func buildMetadata(frontApp: NSRunningApplication?) -> CaptureMetadata {
+    private func buildMetadata(frontApp: NSRunningApplication?) async -> CaptureMetadata {
         let appName = frontApp?.localizedName ?? ""
         let bundleID = frontApp?.bundleIdentifier ?? ""
         var windowTitle = ""
         var tabName: String? = nil
+        var browserURL: String? = nil
+        var isPrivateBrowsing = false
 
         if let pid = frontApp?.processIdentifier {
             let options = CGWindowListOption.optionOnScreenOnly
@@ -180,25 +182,30 @@ class CaptureEngine {
         }
 
         if isBrowser(bundleID: bundleID) {
-            // Window title for browsers is typically "Page Title - Browser Name"
-            // Extract the page title portion
-            let knownSuffixes = [" - Safari", " - Google Chrome", " - Firefox",
-                                 " - Microsoft Edge", " - Brave", " - Arc"]
+            let info = await BrowserExtractor.info(bundleID: bundleID)
+            browserURL = info.url
+            isPrivateBrowsing = info.isPrivate
+
+            // Strip browser name suffix from window title to get page title
+            let knownSuffixes = [" — Safari", " - Safari", " - Google Chrome",
+                                 " - Firefox", " - Microsoft Edge", " - Brave Browser",
+                                 " - Brave", " - Arc"]
+            var pageTitle = windowTitle
             for suffix in knownSuffixes where windowTitle.hasSuffix(suffix) {
-                tabName = String(windowTitle.dropLast(suffix.count))
+                pageTitle = String(windowTitle.dropLast(suffix.count))
                 break
             }
-            tabName = tabName ?? windowTitle
+            tabName = pageTitle.isEmpty ? nil : pageTitle
         }
 
         return CaptureMetadata(
             activeApp: appName,
             bundleID: bundleID,
             windowTitle: windowTitle,
-            browserURL: nil,
+            browserURL: browserURL,
             tabName: tabName,
             displayNumber: 0,
-            isPrivateBrowsing: false
+            isPrivateBrowsing: isPrivateBrowsing
         )
     }
 
